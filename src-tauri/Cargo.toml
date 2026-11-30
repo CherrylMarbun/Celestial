@@ -1,6 +1,6 @@
 [package]
 name = "celestial"
-version = "0.1.0"
+version = "0.1.1"
 description = "Antigravity MITM router and model switcher"
 authors = ["Celestial Contributors"]
 license = "MIT"
@@ -23,6 +23,7 @@ hyper = { version = "1", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1", features = ["tokio", "server-auto", "service"] }
 rcgen = { version = "0.13", default-features = false, features = ["ring", "pem"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
+ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 rustls-pki-types = "1"
 serde = { version = "1", features = ["derive"] }

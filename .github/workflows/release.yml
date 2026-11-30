@@ -60,3 +60,26 @@ jobs:
           releaseDraft: true
           prerelease: false
           args: ${{ matrix.args }}
+
+  publish-release:
+    needs: publish-tauri
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat <<'EOF' > /tmp/release-notes.md
+          Cross-platform release builds for Windows, macOS (Apple Silicon & Intel), and Linux.
+
+          ### Fixes in ${{ github.ref_name }}
+          - Verify local MITM Root CA trust by exact SHA-1 thumbprint instead of CN alone, purging stale CA entries on reinstall
+          - Enforce RFC 5280 AuthorityKeyIdentifier, 365-day UTCTime validity, and ECDSA-compliant `digitalSignature` key usage on generated leaf certs
+          - Harden dual-stack `127.0.0.1` + `::1` bind lockstep and multi-tier public DNS/DoH bypass (`8.8.8.8` / `1.1.1.1` / `9.9.9.9`) for passthrough and quota fetch
+          EOF
+          gh release edit "${{ github.ref_name }}" \
+            --repo "${{ github.repository }}" \
+            --draft=false \
+            --latest \
+            --notes-file /tmp/release-notes.md

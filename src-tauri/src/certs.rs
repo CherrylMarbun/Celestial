@@ -1,7 +1,8 @@
 use rcgen::{
     BasicConstraints, Certificate, CertificateParams, DistinguishedName, DnType,
-    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType,
+    ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose, SanType, date_time_ymd,
 };
+use ring::digest::{SHA1_FOR_LEGACY_USE_ONLY, digest};
 use rustls::crypto::ring::sign::any_supported_type;
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
@@ -11,6 +12,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const ROOT_CA_CN: &str = "Celestial Local MITM Root CA";
 
@@ -18,6 +20,7 @@ pub const ROOT_CA_CN: &str = "Celestial Local MITM Root CA";
 pub struct MitmCertAuthority {
     ca_cert_path: PathBuf,
     ca_cert_der: CertificateDer<'static>,
+    ca_thumbprint_sha1: String,
     ca_cert: Arc<Certificate>,
     ca_key: Arc<KeyPair>,
     leaf_cache: Arc<RwLock<HashMap<String, Arc<CertifiedKey>>>>,
@@ -31,6 +34,7 @@ impl std::fmt::Debug for MitmCertAuthority {
             .map_or(0, |guard| guard.len());
         f.debug_struct("MitmCertAuthority")
             .field("ca_cert_path", &self.ca_cert_path)
+            .field("ca_thumbprint_sha1", &self.ca_thumbprint_sha1)
             .field("cached_leaves", &cached)
             .finish()
     }
@@ -38,6 +42,8 @@ impl std::fmt::Debug for MitmCertAuthority {
 
 fn root_ca_params() -> CertificateParams {
     let mut params = CertificateParams::default();
+    params.not_before = date_time_ymd(2025, 1, 1);
+    params.not_after = date_time_ymd(2036, 1, 1);
     let mut dn = DistinguishedName::new();
     dn.push(DnType::CommonName, ROOT_CA_CN);
     dn.push(DnType::OrganizationName, "Celestial Local MITM");
@@ -86,9 +92,11 @@ impl MitmCertAuthority {
         };
 
         let ca_der = pem_first_cert_der(&ca_cert_pem).unwrap_or_else(|| ca_cert.der().to_vec());
+        let ca_thumbprint_sha1 = sha1_upper_hex(&ca_der);
         Ok(Self {
             ca_cert_path: cert_path,
             ca_cert_der: CertificateDer::from(ca_der),
+            ca_thumbprint_sha1,
             ca_cert: Arc::new(ca_cert),
             ca_key: Arc::new(ca_key),
             leaf_cache: Arc::new(RwLock::new(HashMap::new())),
@@ -98,6 +106,16 @@ impl MitmCertAuthority {
     #[must_use]
     pub fn ca_cert_path(&self) -> &Path {
         &self.ca_cert_path
+    }
+
+    #[must_use]
+    pub fn ca_cert_der(&self) -> &[u8] {
+        self.ca_cert_der.as_ref()
+    }
+
+    #[must_use]
+    pub fn ca_thumbprint_sha1(&self) -> &str {
+        &self.ca_thumbprint_sha1
     }
 
     pub fn certified_key_for_host(&self, sni_host: &str) -> Result<Arc<CertifiedKey>, String> {
@@ -117,14 +135,30 @@ impl MitmCertAuthority {
             .map_err(|e| format!("failed generating leaf key: {e}"))?;
         let mut params = CertificateParams::new(vec![host.clone()])
             .map_err(|e| format!("invalid SNI host '{host}': {e}"))?;
+        let now = SystemTime::now();
+        let not_before_secs = now
+            .checked_sub(Duration::from_secs(86_400))
+            .unwrap_or(UNIX_EPOCH)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let not_after_secs = now
+            .checked_add(Duration::from_secs(365 * 86_400))
+            .unwrap_or(now)
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let (nb_y, nb_m, nb_d) = days_to_ymd(i64::try_from(not_before_secs / 86_400).unwrap_or(20_454));
+        let (na_y, na_m, na_d) = days_to_ymd(i64::try_from(not_after_secs / 86_400).unwrap_or(20_819));
+        params.not_before = date_time_ymd(nb_y, nb_m, nb_d);
+        params.not_after = date_time_ymd(na_y, na_m, na_d);
+        params.use_authority_key_identifier_extension = true;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, host.clone());
         params.distinguished_name = dn;
         params.is_ca = IsCa::NoCa;
-        params.key_usages = vec![
-            KeyUsagePurpose::DigitalSignature,
-            KeyUsagePurpose::KeyEncipherment,
-        ];
+        // ECDSA keys only assert digitalSignature under RFC 5480 Section 4.2.1.3.
+        params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
         params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
         if let Ok(ip) = host.parse::<std::net::IpAddr>() {
             params.subject_alt_names = vec![SanType::IpAddress(ip)];
@@ -176,6 +210,40 @@ impl ResolvesServerCert for DynamicSniResolver {
             .unwrap_or("daily-cloudcode-pa.googleapis.com");
         self.ca.certified_key_for_host(sni).ok()
     }
+}
+
+/// Converts days since Unix epoch (1970-01-01) to UTC `(year, month, day)`.
+fn days_to_ymd(days_since_epoch: i64) -> (i32, u8, u8) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = mp + if mp < 10 { 3 } else { -9 };
+    let year = y + i64::from(m <= 2);
+    (
+        i32::try_from(year).unwrap_or(2026),
+        u8::try_from(m).unwrap_or(1),
+        u8::try_from(d).unwrap_or(1),
+    )
+}
+
+fn sha1_upper_hex(bytes: &[u8]) -> String {
+    use std::fmt::Write as _;
+    let d = digest(&SHA1_FOR_LEGACY_USE_ONLY, bytes);
+    let mut out = String::with_capacity(40);
+    for b in d.as_ref() {
+        let _ = write!(out, "{b:02X}");
+    }
+    out
+}
+
+#[must_use]
+pub fn cert_pem_sha1_hex(pem: &str) -> Option<String> {
+    pem_first_cert_der(pem).map(|der| sha1_upper_hex(&der))
 }
 
 fn pem_first_cert_der(pem: &str) -> Option<Vec<u8>> {
@@ -239,30 +307,62 @@ fn hidden_certutil() -> Command {
     cmd
 }
 
-#[must_use]
-pub fn is_ca_trusted() -> bool {
+fn normalize_hex_digits(raw: &str) -> String {
+    raw.bytes()
+        .filter(|b| b.is_ascii_hexdigit())
+        .map(|b| (b as char).to_ascii_uppercase())
+        .collect()
+}
+
+fn is_sha1_trusted(sha1_hex: &str) -> bool {
+    let target = normalize_hex_digits(sha1_hex);
+    if target.len() != 40 {
+        return false;
+    }
     #[cfg(target_os = "windows")]
     {
-        hidden_certutil()
-            .args(["-user", "-verifystore", "Root", ROOT_CA_CN])
-            .output()
-            .is_ok_and(|o| o.status.success())
-            || hidden_certutil()
-                .args(["-verifystore", "Root", ROOT_CA_CN])
-                .output()
-                .is_ok_and(|o| o.status.success())
+        for args in [
+            ["-store", "Root", target.as_str()].as_slice(),
+            ["-user", "-store", "Root", target.as_str()].as_slice(),
+        ] {
+            if let Ok(out) = hidden_certutil().args(args).output()
+                && out.status.success()
+            {
+                let hay = normalize_hex_digits(&String::from_utf8_lossy(&out.stdout));
+                if hay.contains(&target) {
+                    return true;
+                }
+            }
+        }
+        false
     }
     #[cfg(target_os = "macos")]
     {
-        Command::new("security")
-            .args(["find-certificate", "-c", ROOT_CA_CN])
+        let Ok(out) = Command::new("security")
+            .args(["find-certificate", "-a", "-Z", "-c", ROOT_CA_CN])
             .output()
-            .is_ok_and(|o| o.status.success())
+        else {
+            return false;
+        };
+        if !out.status.success() {
+            return false;
+        }
+        let hay = normalize_hex_digits(&String::from_utf8_lossy(&out.stdout));
+        hay.contains(&target)
     }
     #[cfg(target_os = "linux")]
     {
-        Path::new("/usr/local/share/ca-certificates/celestial-mitm.crt").exists()
-            || Path::new("/etc/pki/ca-trust/source/anchors/celestial-mitm.crt").exists()
+        [
+            "/usr/local/share/ca-certificates/celestial-mitm.crt",
+            "/etc/pki/ca-trust/source/anchors/celestial-mitm.crt",
+        ]
+        .iter()
+        .any(|p| {
+            fs::read_to_string(p)
+                .ok()
+                .and_then(|pem| cert_pem_sha1_hex(&pem))
+                .is_some_and(|installed| installed.eq_ignore_ascii_case(&target))
+        })
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
     {
@@ -270,17 +370,44 @@ pub fn is_ca_trusted() -> bool {
     }
 }
 
-pub fn install_ca_cert(cert_path: &Path) -> Result<String, String> {
+#[must_use]
+pub fn is_ca_cert_trusted(ca: &MitmCertAuthority) -> bool {
+    is_sha1_trusted(ca.ca_thumbprint_sha1())
+}
+
+#[must_use]
+pub fn is_ca_dir_trusted(ca_dir: &Path) -> bool {
+    let cert_path = ca_dir.join("rootCA.crt");
+    let Ok(pem) = fs::read_to_string(cert_path) else {
+        return false;
+    };
+    let Some(sha1) = cert_pem_sha1_hex(&pem) else {
+        return false;
+    };
+    is_sha1_trusted(&sha1)
+}
+
+pub fn install_ca_cert(ca: &MitmCertAuthority) -> Result<String, String> {
+    let cert_path = ca.ca_cert_path();
     #[cfg(target_os = "windows")]
     {
         let path_str = cert_path.to_string_lossy().into_owned();
+        if !is_ca_cert_trusted(ca) {
+            let _ = hidden_certutil()
+                .args(["-delstore", "Root", ROOT_CA_CN])
+                .output();
+            let _ = hidden_certutil()
+                .args(["-user", "-delstore", "Root", ROOT_CA_CN])
+                .output();
+        }
         let lm_out = hidden_certutil()
             .args(["-addstore", "-f", "Root", &path_str])
             .output()
             .map_err(|e| format!("failed invoking certutil: {e}"))?;
         if lm_out.status.success() {
             return Ok(format!(
-                "Installed Root CA ({path_str}) into Windows LocalMachine Root store"
+                "Installed Root CA ({path_str}, sha1={}) into Windows LocalMachine Root store",
+                ca.ca_thumbprint_sha1()
             ));
         }
         let cu_out = hidden_certutil()
@@ -289,12 +416,17 @@ pub fn install_ca_cert(cert_path: &Path) -> Result<String, String> {
             .map_err(|e| format!("failed invoking certutil: {e}"))?;
         if cu_out.status.success() {
             return Ok(format!(
-                "Installed Root CA ({path_str}) into Windows CurrentUser Root store"
+                "Installed Root CA ({path_str}, sha1={}) into Windows CurrentUser Root store",
+                ca.ca_thumbprint_sha1()
             ));
         }
-        let err = String::from_utf8_lossy(&lm_out.stderr).trim().to_owned();
-        let msg = String::from_utf8_lossy(&lm_out.stdout).trim().to_owned();
-        Err(format!("certutil failed: {err} {msg}"))
+        let lm_err = String::from_utf8_lossy(&lm_out.stderr).trim().to_owned();
+        let lm_msg = String::from_utf8_lossy(&lm_out.stdout).trim().to_owned();
+        let cu_err = String::from_utf8_lossy(&cu_out.stderr).trim().to_owned();
+        let cu_msg = String::from_utf8_lossy(&cu_out.stdout).trim().to_owned();
+        Err(format!(
+            "certutil failed (LocalMachine: {lm_msg} {lm_err}; CurrentUser: {cu_msg} {cu_err})"
+        ))
     }
     #[cfg(target_os = "macos")]
     {
@@ -382,5 +514,53 @@ pub fn install_ca_cert(cert_path: &Path) -> Result<String, String> {
             "automatic Root CA installation is not supported on this OS; import {} manually",
             cert_path.display()
         ))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn days_to_ymd_converts_epoch_and_leap_day() {
+        assert_eq!(days_to_ymd(0), (1970, 1, 1));
+        assert_eq!(days_to_ymd(19_782), (2024, 2, 29));
+        assert_eq!(days_to_ymd(20_454), (2026, 1, 1));
+    }
+
+    #[test]
+    fn root_ca_thumbprint_and_leaf_aki_are_consistent() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "celestial-ca-test-{}-{nanos}",
+            std::process::id()
+        ));
+        assert!(!is_ca_dir_trusted(&dir));
+
+        let ca1 = MitmCertAuthority::load_or_generate(&dir).unwrap();
+        let pem = fs::read_to_string(ca1.ca_cert_path()).unwrap();
+        assert_eq!(ca1.ca_thumbprint_sha1().len(), 40);
+        assert_eq!(
+            cert_pem_sha1_hex(&pem).as_deref(),
+            Some(ca1.ca_thumbprint_sha1())
+        );
+
+        let ca2 = MitmCertAuthority::load_or_generate(&dir).unwrap();
+        assert_eq!(ca1.ca_thumbprint_sha1(), ca2.ca_thumbprint_sha1());
+
+        let leaf = ca2
+            .certified_key_for_host("daily-cloudcode-pa.googleapis.com")
+            .unwrap();
+        assert_eq!(leaf.cert.len(), 2);
+        assert!(
+            leaf.cert[0].as_ref().windows(3).any(|w| w == [0x55, 0x1D, 0x23]),
+            "leaf cert missing AuthorityKeyIdentifier extension"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

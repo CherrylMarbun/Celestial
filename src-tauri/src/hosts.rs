@@ -38,7 +38,7 @@ const LINE_ENDING: &str = if cfg!(target_os = "windows") {
     "\n"
 };
 
-pub fn enable_hosts_redirect() -> Result<(), String> {
+pub fn enable_hosts_redirect(include_ipv6: bool) -> Result<(), String> {
     let path = system_hosts_path();
     let existing = fs::read_to_string(&path).map_err(|e| {
         format!(
@@ -55,7 +55,9 @@ pub fn enable_hosts_redirect() -> Result<(), String> {
 
     for host in DEFAULT_MITM_HOSTS {
         lines.push(format!("127.0.0.1 {host} {TAG}"));
-        lines.push(format!("::1 {host} {TAG}"));
+        if include_ipv6 {
+            lines.push(format!("::1 {host} {TAG}"));
+        }
     }
 
     let mut out = lines.join(LINE_ENDING);

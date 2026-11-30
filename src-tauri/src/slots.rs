@@ -3,7 +3,7 @@ use crate::traffic::now_hms;
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
-use std::net::{IpAddr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, RwLock};
 use std::time::Duration;
 
@@ -481,31 +481,6 @@ async fn discover_local_antigravity_servers() -> Vec<(String, Vec<u16>)> {
     Vec::new()
 }
 
-async fn resolve_cloudcode_ip() -> Option<IpAddr> {
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(4))
-        .build()
-        .ok()?;
-    let resp = client
-        .get("https://1.1.1.1/dns-query?name=daily-cloudcode-pa.googleapis.com&type=A")
-        .header("accept", "application/dns-json")
-        .send()
-        .await
-        .ok()?;
-    let val = resp.json::<Value>().await.ok()?;
-    let answers = val.get("Answer")?.as_array()?;
-    for ans in answers {
-        if ans.get("type").and_then(Value::as_u64) == Some(1)
-            && let Some(ip_str) = ans.get("data").and_then(Value::as_str)
-            && let Ok(ip) = ip_str.parse::<IpAddr>()
-            && !ip.is_loopback()
-        {
-            return Some(ip);
-        }
-    }
-    None
-}
-
 impl SlotCatalog {
     #[must_use]
     pub fn new() -> Self {
@@ -931,7 +906,7 @@ impl SlotCatalog {
             let mut builder = reqwest::Client::builder()
                 .timeout(Duration::from_secs(10))
                 .use_rustls_tls();
-            if let Some(ip) = resolve_cloudcode_ip().await {
+            if let Some(ip) = crate::mitm::resolve_public_ipv4("daily-cloudcode-pa.googleapis.com").await {
                 builder = builder.resolve(
                     "daily-cloudcode-pa.googleapis.com",
                     SocketAddr::new(ip, 443),

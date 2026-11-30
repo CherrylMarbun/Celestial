@@ -47,6 +47,7 @@ pub struct MitmRuntimeDeps {
 
 pub struct MitmServerHandle {
     pub local_addr: SocketAddr,
+    pub ipv6_bound: bool,
     shutdown: watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
@@ -83,38 +84,194 @@ fn format_stage(headers: &[(String, String)], content_encoding: Option<&str>, bo
     }
 }
 
-async fn resolve_real_upstream_ips() -> HashMap<String, IpAddr> {
-    let mut map = HashMap::new();
-    let Ok(doh_client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(5))
-        .build()
-    else {
-        return map;
-    };
+fn is_public_routable_ipv4(ip: Ipv4Addr) -> bool {
+    !ip.is_private()
+        && !ip.is_loopback()
+        && !ip.is_link_local()
+        && !ip.is_unspecified()
+        && !ip.is_multicast()
+        && !ip.is_broadcast()
+}
 
-    for host in DEFAULT_MITM_HOSTS {
-        let url = format!("https://1.1.1.1/dns-query?name={host}&type=A");
-        if let Ok(resp) = doh_client
-            .get(&url)
-            .header("accept", "application/dns-json")
-            .send()
-            .await
-            && let Ok(val) = resp.json::<Value>().await
-            && let Some(answers) = val.get("Answer").and_then(Value::as_array)
-        {
-            for ans in answers {
-                if ans.get("type").and_then(Value::as_u64) == Some(1)
-                    && let Some(ip_str) = ans.get("data").and_then(Value::as_str)
-                    && let Ok(ip) = ip_str.parse::<IpAddr>()
-                    && !ip.is_loopback()
-                {
-                    map.insert((*host).to_owned(), ip);
-                    break;
+fn is_public_routable_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => is_public_routable_ipv4(v4),
+        IpAddr::V6(v6) => !v6.is_loopback() && !v6.is_unspecified() && !v6.is_multicast(),
+    }
+}
+
+fn build_dns_a_query(host: &str, tx_id: u16) -> Option<Vec<u8>> {
+    let clean = host.trim().trim_end_matches('.');
+    if clean.is_empty() || clean.len() > 253 {
+        return None;
+    }
+    let mut pkt = Vec::with_capacity(clean.len() + 18);
+    pkt.extend_from_slice(&tx_id.to_be_bytes());
+    pkt.extend_from_slice(&[0x01, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00]);
+    for label in clean.split('.') {
+        let len = u8::try_from(label.len()).ok()?;
+        if len == 0 || len > 63 {
+            return None;
+        }
+        pkt.push(len);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0x00);
+    pkt.extend_from_slice(&[0x00, 0x01, 0x00, 0x01]);
+    Some(pkt)
+}
+
+fn skip_dns_name(packet: &[u8], mut offset: usize) -> Option<usize> {
+    for _ in 0..64 {
+        let len = *packet.get(offset)?;
+        if len == 0 {
+            return Some(offset + 1);
+        }
+        if (len & 0xC0) == 0xC0 {
+            let _ = packet.get(offset + 1)?;
+            return Some(offset + 2);
+        }
+        if len > 63 {
+            return None;
+        }
+        offset = offset.checked_add(1 + usize::from(len))?;
+        if offset > packet.len() {
+            return None;
+        }
+    }
+    None
+}
+
+fn parse_dns_a_response(packet: &[u8], expected_tx_id: u16) -> Vec<IpAddr> {
+    if packet.len() < 12
+        || u16::from_be_bytes([packet[0], packet[1]]) != expected_tx_id
+        || (packet[2] & 0x80) == 0
+        || (packet[3] & 0x0F) != 0
+    {
+        return Vec::new();
+    }
+    let qd_count = usize::from(u16::from_be_bytes([packet[4], packet[5]]));
+    let an_count = usize::from(u16::from_be_bytes([packet[6], packet[7]]));
+    let mut offset = 12usize;
+    for _ in 0..qd_count {
+        let Some(next) = skip_dns_name(packet, offset) else {
+            return Vec::new();
+        };
+        if next + 4 > packet.len() {
+            return Vec::new();
+        }
+        offset = next + 4;
+    }
+    let mut addrs = Vec::new();
+    for _ in 0..an_count {
+        let Some(next) = skip_dns_name(packet, offset) else {
+            break;
+        };
+        if next + 10 > packet.len() {
+            break;
+        }
+        let rr_type = u16::from_be_bytes([packet[next], packet[next + 1]]);
+        let rr_class = u16::from_be_bytes([packet[next + 2], packet[next + 3]]);
+        let rd_len = usize::from(u16::from_be_bytes([packet[next + 8], packet[next + 9]]));
+        let rdata_start = next + 10;
+        let Some(rdata_end) = rdata_start.checked_add(rd_len) else {
+            break;
+        };
+        if rdata_end > packet.len() {
+            break;
+        }
+        if rr_type == 1 && rr_class == 1 && rd_len == 4 {
+            let v4 = Ipv4Addr::new(
+                packet[rdata_start],
+                packet[rdata_start + 1],
+                packet[rdata_start + 2],
+                packet[rdata_start + 3],
+            );
+            if is_public_routable_ipv4(v4) {
+                addrs.push(IpAddr::V4(v4));
+            }
+        }
+        offset = rdata_end;
+    }
+    addrs
+}
+
+pub(crate) async fn resolve_public_ipv4(host: &str) -> Option<IpAddr> {
+    // Tier 1: Direct UDP DNS A query bypassing hosts file across three public resolvers.
+    if let Some(query) = build_dns_a_query(host, 0xCE1E)
+        && let Ok(sock) = tokio::net::UdpSocket::bind("0.0.0.0:0").await
+    {
+        let mut buf = [0u8; 512];
+        for server in ["8.8.8.8:53", "1.1.1.1:53", "9.9.9.9:53"] {
+            if let Ok(addr) = server.parse::<SocketAddr>()
+                && sock.send_to(&query, addr).await.is_ok()
+                && let Ok(Ok((n, _))) =
+                    tokio::time::timeout(Duration::from_millis(800), sock.recv_from(&mut buf)).await
+                && let Some(ip) = parse_dns_a_response(&buf[..n], 0xCE1E).into_iter().next()
+            {
+                return Some(ip);
+            }
+        }
+    }
+
+    // Tier 2: DoH JSON fallback.
+    if let Ok(doh_client) = reqwest::Client::builder()
+        .timeout(Duration::from_secs(3))
+        .build()
+    {
+        for url in [
+            format!("https://8.8.8.8/resolve?name={host}&type=A"),
+            format!("https://1.1.1.1/dns-query?name={host}&type=A"),
+        ] {
+            if let Ok(resp) = doh_client
+                .get(&url)
+                .header("accept", "application/dns-json")
+                .send()
+                .await
+                && let Ok(val) = resp.json::<Value>().await
+                && let Some(answers) = val.get("Answer").and_then(Value::as_array)
+            {
+                for ans in answers {
+                    if ans.get("type").and_then(Value::as_u64) == Some(1)
+                        && let Some(ip_str) = ans.get("data").and_then(Value::as_str)
+                        && let Ok(ip) = ip_str.parse::<IpAddr>()
+                        && is_public_routable_ip(ip)
+                    {
+                        return Some(ip);
+                    }
                 }
             }
         }
     }
-    map
+
+    // Tier 3: OS resolver fallback (valid when hosts is not yet redirected).
+    if let Ok(Ok(addrs)) = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::net::lookup_host((host, 443)),
+    )
+    .await
+    {
+        for sa in addrs {
+            if is_public_routable_ip(sa.ip()) {
+                return Some(sa.ip());
+            }
+        }
+    }
+
+    None
+}
+
+async fn resolve_real_upstream_ips() -> Result<HashMap<String, IpAddr>, String> {
+    let mut map = HashMap::new();
+    for host in DEFAULT_MITM_HOSTS {
+        let Some(ip) = resolve_public_ipv4(host).await else {
+            return Err(format!(
+                "failed resolving real upstream IP for {host} (UDP DNS 8.8.8.8/1.1.1.1/9.9.9.9 and DoH all failed; refusing unpinned passthrough that would self-loop)"
+            ));
+        };
+        map.insert((*host).to_owned(), ip);
+    }
+    Ok(map)
 }
 
 fn build_passthrough_client(resolved: &HashMap<String, IpAddr>) -> Result<reqwest::Client, String> {
@@ -137,7 +294,7 @@ pub async fn spawn_mitm_server(
     let tls_cfg = ca.build_server_config()?;
     let acceptor = TlsAcceptor::from(tls_cfg);
 
-    let resolved_ips = resolve_real_upstream_ips().await;
+    let resolved_ips = resolve_real_upstream_ips().await?;
     let passthrough_client = build_passthrough_client(&resolved_ips)?;
     let upstream_client = reqwest::Client::builder()
         .timeout(Duration::from_secs(180))
@@ -152,8 +309,26 @@ pub async fn spawn_mitm_server(
     let local_addr = listener
         .local_addr()
         .map_err(|e| format!("failed reading MITM local_addr: {e}"))?;
-    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), port);
-    let listener_v6 = TcpListener::bind(v6_addr).await.ok();
+    let v6_addr = SocketAddr::new(IpAddr::V6(Ipv6Addr::LOCALHOST), local_addr.port());
+    let listener_v6 = if port != 0 {
+        match TcpListener::bind(v6_addr).await {
+            Ok(l) => Some(l),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::AddrInUse | std::io::ErrorKind::PermissionDenied
+                ) =>
+            {
+                return Err(format!(
+                    "failed binding IPv6 MITM listener on {v6_addr}: {e} (check port {port} is free / close other MITM apps)"
+                ));
+            }
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
+    let ipv6_bound = listener_v6.is_some();
 
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
@@ -238,6 +413,7 @@ pub async fn spawn_mitm_server(
 
     Ok(MitmServerHandle {
         local_addr,
+        ipv6_bound,
         shutdown: shutdown_tx,
         task,
     })

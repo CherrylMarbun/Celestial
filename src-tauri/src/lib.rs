@@ -7,7 +7,9 @@ pub mod slots;
 pub mod traffic;
 pub mod websearch;
 
-use crate::certs::{MitmCertAuthority, install_ca_cert as install_root_ca, is_ca_trusted};
+use crate::certs::{
+    MitmCertAuthority, install_ca_cert as install_root_ca, is_ca_cert_trusted, is_ca_dir_trusted,
+};
 use crate::config::{
     AppConfig, ModelInfo, ModelTarget, ProviderConfig, WebSearchStrategy, config_file_path,
     data_root_dir, load_config_from, save_config_to,
@@ -109,7 +111,7 @@ async fn build_status_snapshot(state: &AppState) -> MitmStatus {
     MitmStatus {
         running,
         hosts_active: has_celestial_hosts_entries(),
-        ca_trusted: is_ca_trusted(),
+        ca_trusted: is_ca_dir_trusted(&state.ca_dir),
         port: cfg.mitm_port,
         ca_path: state.ca_dir.join("rootCA.crt").to_string_lossy().into_owned(),
         capture_full: cfg.capture_full,
@@ -119,9 +121,9 @@ async fn build_status_snapshot(state: &AppState) -> MitmStatus {
 async fn start_mitm_if_stopped(app: &AppHandle, state: &AppState) -> Result<MitmStatus, String> {
     let mut handle_guard = state.mitm_handle.lock().await;
     if handle_guard.is_none() {
-        if !is_ca_trusted() {
-            let auth = MitmCertAuthority::load_or_generate(&state.ca_dir)?;
-            install_root_ca(auth.ca_cert_path())?;
+        let auth = MitmCertAuthority::load_or_generate(&state.ca_dir)?;
+        if !is_ca_cert_trusted(&auth) {
+            install_root_ca(&auth)?;
         }
         let port = state.config.read().unwrap_or_else(|e| e.into_inner()).mitm_port;
         let deps = MitmRuntimeDeps {
@@ -132,7 +134,7 @@ async fn start_mitm_if_stopped(app: &AppHandle, state: &AppState) -> Result<Mitm
             app_handle: Some(app.clone()),
         };
         let handle = spawn_mitm_server(deps, port).await?;
-        if let Err(err) = enable_hosts_redirect() {
+        if let Err(err) = enable_hosts_redirect(handle.ipv6_bound) {
             handle.stop().await;
             return Err(err);
         }
@@ -192,7 +194,7 @@ async fn set_capture_full(enabled: bool, state: State<'_, AppState>) -> Result<b
 #[tauri::command]
 async fn install_ca_cert(state: State<'_, AppState>) -> Result<String, String> {
     let auth = MitmCertAuthority::load_or_generate(&state.ca_dir)?;
-    install_root_ca(auth.ca_cert_path())
+    install_root_ca(&auth)
 }
 
 #[tauri::command]

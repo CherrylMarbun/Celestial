@@ -91,9 +91,83 @@ impl Default for AppConfig {
 }
 
 pub fn data_root_dir() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+        && exe_dir.join("portable.txt").exists()
+    {
+        return exe_dir.join("data");
+    }
+
+    let resolved = resolve_os_data_dir();
+    let cfg_path = resolved.join("config.json");
+    if !cfg_path.exists() {
+        migrate_legacy_config_if_present(&resolved, &cfg_path);
+    }
+    resolved
+}
+
+fn resolve_os_data_dir() -> PathBuf {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(local) = std::env::var_os("LOCALAPPDATA")
+            && !local.is_empty()
+        {
+            return PathBuf::from(local).join("Celestial").join("data");
+        }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("Celestial")
+                .join("data");
+        }
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        if let Some(xdg) = std::env::var_os("XDG_DATA_HOME")
+            && !xdg.is_empty()
+        {
+            return PathBuf::from(xdg).join("celestial").join("data");
+        }
+        if let Some(home) = std::env::var_os("HOME")
+            && !home.is_empty()
+        {
+            return PathBuf::from(home)
+                .join(".local")
+                .join("share")
+                .join("celestial")
+                .join("data");
+        }
+    }
     std::env::current_dir()
         .unwrap_or_else(|_| PathBuf::from("."))
         .join("data")
+}
+
+fn migrate_legacy_config_if_present(target_dir: &Path, target_cfg: &Path) {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(exe_dir) = exe.parent()
+    {
+        candidates.push(exe_dir.join("data").join("config.json"));
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidates.push(cwd.join("data").join("config.json"));
+    }
+    for legacy in candidates {
+        if legacy != target_cfg
+            && legacy.is_file()
+            && fs::create_dir_all(target_dir).is_ok()
+            && fs::copy(&legacy, target_cfg).is_ok()
+        {
+            break;
+        }
+    }
 }
 
 pub fn config_file_path() -> PathBuf {

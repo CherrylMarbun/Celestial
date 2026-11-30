@@ -49,6 +49,60 @@ pub struct MitmStatus {
     pub capture_full: bool,
 }
 
+#[must_use]
+pub fn is_process_elevated() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        winreg::RegKey::predef(winreg::enums::HKEY_USERS)
+            .open_subkey("S-1-5-19")
+            .is_ok()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        true
+    }
+}
+
+pub fn ensure_windows_admin_or_relaunch() {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+        if is_process_elevated() || std::env::var_os("CELESTIAL_SKIP_ADMIN_CHECK").is_some() {
+            return;
+        }
+        if std::env::args().any(|a| a == "--elevated-relaunch") {
+            let _ = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Add-Type -AssemblyName System.Windows.Forms; [void][System.Windows.Forms.MessageBox]::Show('Celestial requires Administrator privileges to bind port 443 and manage hosts.', 'Celestial - Administrator Required', 'OK', 'Warning')",
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .status();
+            std::process::exit(1);
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let _ = std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-WindowStyle",
+                    "Hidden",
+                    "-Command",
+                    "Remove-Item Env:__COMPAT_LAYER -ErrorAction SilentlyContinue; Start-Process -FilePath $env:CELESTIAL_SELF_EXE -ArgumentList '--elevated-relaunch' -Verb RunAs",
+                ])
+                .env_remove("__COMPAT_LAYER")
+                .env("CELESTIAL_SELF_EXE", &exe)
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+        }
+        std::process::exit(0);
+    }
+}
+
 fn persist_config(state: &AppState) -> Result<(), String> {
     let snapshot = state.config.read().unwrap_or_else(|e| e.into_inner()).clone();
     save_config_to(&state.config_path, &snapshot)
@@ -353,13 +407,16 @@ async fn test_web_search(
 }
 
 pub fn run() {
+    let data_dir = data_root_dir();
     let config_path = config_file_path();
     let cfg = load_config_from(&config_path).unwrap_or_default();
+    let slots = SlotCatalog::new();
+    slots.configure_alias_cache(data_dir.join("slot_aliases.json"));
     let state = AppState {
         config: Arc::new(RwLock::new(cfg)),
         config_path,
-        ca_dir: data_root_dir().join("mitm"),
-        slots: SlotCatalog::new(),
+        ca_dir: data_dir.join("mitm"),
+        slots,
         traffic: TrafficRing::new(),
         mitm_handle: AsyncMutex::new(None),
     };
@@ -409,6 +466,14 @@ pub fn run() {
                 let st = auto_app.state::<AppState>();
                 if let Ok(status) = start_mitm_if_stopped(&auto_app, &st).await {
                     let _ = auto_app.emit("mitm-status-changed", &status);
+                }
+            });
+
+            let hydrate_app = app.handle().clone();
+            tauri::async_runtime::spawn(async move {
+                let st = hydrate_app.state::<AppState>();
+                if let Ok(snap) = st.slots.active_fetch_quota().await {
+                    let _ = hydrate_app.emit("quota-updated", &snap);
                 }
             });
 

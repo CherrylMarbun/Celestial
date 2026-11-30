@@ -3,7 +3,6 @@ use crate::config::{AppConfig, ModelTarget, ProviderConfig, ProviderKind, WebSea
 use crate::hosts::DEFAULT_MITM_HOSTS;
 use crate::slots::{
     SlotCatalog, extract_antigravity_model, is_tab_autocomplete, is_web_search_or_sonar,
-    normalize_slot_family,
 };
 use crate::traffic::{
     TrafficRecord, TrafficRing, UsageStats, decode_body_readable, decompress_if_encoded,
@@ -421,8 +420,7 @@ pub async fn spawn_mitm_server(
 
 fn is_generation_path(path_q: &str) -> bool {
     let p = path_q.split('?').next().unwrap_or(path_q);
-    p.starts_with("/v1internal")
-        && (p.contains(":generateContent") || p.contains(":streamGenerateContent"))
+    p.contains(":generateContent") || p.contains(":streamGenerateContent")
 }
 
 fn collect_header_pairs(headers: &HeaderMap) -> Vec<(String, String)> {
@@ -517,13 +515,23 @@ async fn handle_mitm_http(
         .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
 
+    let decoded_req = decompress_if_encoded(req_encoding.as_deref(), &req_bytes);
+    let body_val = serde_json::from_slice::<Value>(&decoded_req).ok();
+    let slot_raw = body_val
+        .as_ref()
+        .and_then(|v| extract_antigravity_model(&path_q, v));
+
+    if method == Method::POST
+        && is_generation_path(&path_q)
+        && slot_raw
+            .as_deref()
+            .is_some_and(|r| deps.slots.is_unresolved_placeholder(r))
+    {
+        deps.slots.ensure_aliases_hydrated().await;
+    }
+
     let (capture_full, web_search_strategy, search_ctx, resolved_target) = {
         let cfg = deps.config.read().unwrap_or_else(|e| e.into_inner());
-        let decoded_req = decompress_if_encoded(req_encoding.as_deref(), &req_bytes);
-        let body_val = serde_json::from_slice::<Value>(&decoded_req).ok();
-        let slot_raw = body_val
-            .as_ref()
-            .and_then(|v| extract_antigravity_model(&path_q, v));
         let is_tab = body_val
             .as_ref()
             .zip(slot_raw.as_deref())
@@ -533,21 +541,39 @@ async fn handle_mitm_http(
             .zip(slot_raw.as_deref())
             .is_some_and(|(v, m)| is_web_search_or_sonar(m, v));
 
-        let search_ctx = if method == Method::POST && is_generation_path(&path_q) && is_web_search {
+        let resolved_slot = if !is_tab {
+            slot_raw
+                .as_deref()
+                .map(|raw| (raw, deps.slots.resolve_target(raw, &cfg.mappings)))
+        } else {
+            None
+        };
+
+        let sonar_explicitly_mapped = resolved_slot
+            .as_ref()
+            .is_some_and(|(_, (family, target))| {
+                family == "gemini-4-hydrogen-sonar"
+                    && target.is_some()
+                    && cfg.mappings.contains_key("gemini-4-hydrogen-sonar")
+            });
+
+        let search_ctx = if method == Method::POST
+            && is_generation_path(&path_q)
+            && is_web_search
+            && !sonar_explicitly_mapped
+        {
             body_val.clone().map(|v| (slot_raw.clone(), v))
         } else {
             None
         };
 
-        let resolved =
-            if method == Method::POST && is_generation_path(&path_q) && !is_tab && !is_web_search {
-            slot_raw.as_deref().and_then(|raw| {
-                let family = normalize_slot_family(raw);
-                let target = cfg
-                    .mappings
-                    .get(&family)
-                    .or_else(|| cfg.mappings.get(raw))
-                    .cloned()?;
+        let resolved = if method == Method::POST
+            && is_generation_path(&path_q)
+            && !is_tab
+            && search_ctx.is_none()
+        {
+            resolved_slot.and_then(|(raw, (family, target_opt))| {
+                let target = target_opt?;
                 let provider = cfg
                     .providers
                     .iter()
@@ -649,7 +675,9 @@ async fn handle_mitm_http(
                                 host: inbound_host.clone(),
                                 path: path_q.clone(),
                                 slot_raw: sr_raw.clone(),
-                                slot_family: sr_raw.as_deref().map(normalize_slot_family),
+                                slot_family: sr_raw
+                                    .as_deref()
+                                    .map(|s| deps.slots.resolve_family(s)),
                                 target_provider: Some(provider_label.to_owned()),
                                 target_model: Some("web_search".to_owned()),
                                 kind: "mapped".to_owned(),
@@ -785,7 +813,9 @@ async fn try_forward_passthrough(
     let slot_raw = serde_json::from_slice::<Value>(&decoded_req)
         .ok()
         .and_then(|v| extract_antigravity_model(path_q, &v));
-    let slot_family = slot_raw.as_deref().map(normalize_slot_family);
+    let slot_family = slot_raw
+        .as_deref()
+        .map(|s| deps.slots.resolve_family(s));
 
     let req_method = reqwest::Method::from_bytes(method.as_str().as_bytes())
         .unwrap_or(reqwest::Method::POST);

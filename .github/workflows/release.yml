@@ -74,9 +74,9 @@ jobs:
           Cross-platform release builds for Windows, macOS (Apple Silicon & Intel), and Linux.
 
           ### Fixes in ${{ github.ref_name }}
-          - Verify local MITM Root CA trust by exact SHA-1 thumbprint instead of CN alone, purging stale CA entries on reinstall
-          - Enforce RFC 5280 AuthorityKeyIdentifier, 365-day UTCTime validity, and ECDSA-compliant `digitalSignature` key usage on generated leaf certs
-          - Harden dual-stack `127.0.0.1` + `::1` bind lockstep and multi-tier public DNS/DoH bypass (`8.8.8.8` / `1.1.1.1` / `9.9.9.9`) for passthrough and quota fetch
+          - Enforce Windows Administrator execution end-to-end: `perMachine` NSIS install mode, `SLDF_RUNAS_USER` shortcut flag on Start Menu & Desktop `.lnk`, and runtime `RunAs` self-elevation guard stripping `__COMPAT_LAYER`
+          - Anchor `data_root_dir()` to OS user-local app data (`%LOCALAPPDATA%\Celestial\data` on Windows) with automatic legacy `config.json` migration so elevated launches preserve providers, mappings, and Root CA
+          - Fix Antigravity model mapping & anti-passthrough leaks: resolve live & persisted `MODEL_PLACEHOLDER_M*` / `MODEL_OPENAI_*` wire IDs (`slot_aliases.json`), inherit parent family mappings for Orchestrator turns (`gemini-pro-orchestrator-*`, `gemini-flash-worker-agy`) and background `flash-lite` monitors, and hydrate `SlotCatalog` on startup
           EOF
           gh release edit "${{ github.ref_name }}" \
             --repo "${{ github.repository }}" \

@@ -4,8 +4,9 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Serialize, Default)]
 pub struct ActiveAccountInfo {
@@ -106,14 +107,30 @@ const DEFAULT_PRESETS: &[PresetDef] = &[
 /// `-xhigh`, `-minimal`, `-tiered` (including stacked `-tiered-high`), and `models/` share one mapping.
 #[must_use]
 pub fn normalize_slot_family(raw: &str) -> String {
-    let mut clean = raw
-        .trim()
-        .strip_prefix("models/")
-        .unwrap_or(raw.trim())
-        .to_ascii_lowercase();
+    let mut clean = raw.trim().to_ascii_lowercase();
+    loop {
+        if let Some(rest) = clean.strip_prefix("models/") {
+            clean = rest.trim().to_owned();
+        } else if let Some(rest) = clean.strip_prefix("antigravity/") {
+            clean = rest.trim().to_owned();
+        } else {
+            break;
+        }
+    }
     loop {
         let mut stripped = false;
-        for suffix in ["-tiered", "-minimal", "-xhigh", "-low", "-medium", "-high"] {
+        for suffix in [
+            "-tiered",
+            "-minimal",
+            "-xhigh",
+            "-max",
+            "-low",
+            "-medium",
+            "-high",
+            "-thinking",
+            "-preview-customtools",
+            "-preview",
+        ] {
             if let Some(stem) = clean.strip_suffix(suffix)
                 && !stem.is_empty()
             {
@@ -131,41 +148,92 @@ pub fn normalize_slot_family(raw: &str) -> String {
 
 fn clean_display_name(raw: &str) -> String {
     let mut s = raw.trim().to_owned();
-    for suffix in [
-        " (High)",
-        " (Low)",
-        " (Medium)",
-        " (Minimal)",
-        " (XHigh)",
-        " (Tiered)",
-    ] {
-        if let Some(stem) = s.strip_suffix(suffix) {
-            s = stem.trim().to_owned();
-            break;
+    loop {
+        let lower = s.to_ascii_lowercase();
+        let mut matched_len = None;
+        for suffix in [
+            " (high)",
+            " (low)",
+            " (medium)",
+            " (minimal)",
+            " (xhigh)",
+            " (max)",
+            " (tiered)",
+        ] {
+            if lower.ends_with(suffix) && s.len() > suffix.len() {
+                matched_len = Some(suffix.len());
+                break;
+            }
         }
+        let Some(len) = matched_len else {
+            break;
+        };
+        s.truncate(s.len() - len);
+        s = s.trim().to_owned();
     }
     s
 }
 
+#[must_use]
+fn static_placeholder_family(raw: &str) -> Option<&'static str> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let key = lower.strip_prefix("models/").unwrap_or(&lower);
+    match key {
+        "model_placeholder_m26" => Some("claude-opus-4-6"),
+        "model_placeholder_m35" => Some("claude-sonnet-4-6"),
+        "model_placeholder_m318" | "model_placeholder_m319" | "model_placeholder_m320" => {
+            Some("gemini-3.8-flash")
+        }
+        "model_placeholder_m400"
+        | "model_placeholder_m401"
+        | "model_placeholder_m402"
+        | "model_placeholder_m406" => Some("claude-opus-5-5"),
+        "model_placeholder_m403"
+        | "model_placeholder_m404"
+        | "model_placeholder_m405"
+        | "model_placeholder_m407" => Some("claude-sonnet-5-5"),
+        "model_placeholder_m537" => Some("gemini-pro-orchestrator-neon"),
+        "model_openai_gpt_oss_120b_medium" | "model_openai_gpt_oss_120b" => {
+            Some("gpt-oss-120b")
+        }
+        _ => None,
+    }
+}
+
 fn canonical_family_from_label(raw_model: &str, display_name: &str) -> String {
     let raw_lower = raw_model.trim().to_ascii_lowercase();
+    let clean = clean_display_name(display_name).to_ascii_lowercase();
+    match clean.as_str() {
+        "orchestrator (carbon)" => return "gemini-pro-orchestrator".to_owned(),
+        "orchestrator (argon)" => return "gemini-pro-orchestrator-argon".to_owned(),
+        "orchestrator (neon)" => return "gemini-pro-orchestrator-neon".to_owned(),
+        "gemini 4 hydrogen (orchestrator)" => return "gemini-flash-worker-agy".to_owned(),
+        _ => {}
+    }
+
     if !raw_lower.starts_with("model_placeholder_") && !raw_lower.starts_with("model_openai_") {
         return normalize_slot_family(raw_model);
     }
-    let clean = clean_display_name(display_name).to_ascii_lowercase();
+
     match clean.as_str() {
         "gemini 4 hydrogen" => "gemini-4-hydrogen".to_owned(),
+        "gemini 4 hydrogen sonar" => "gemini-4-hydrogen-sonar".to_owned(),
         "gemini 4 carbon" => "gemini-4-carbon".to_owned(),
         "gemini 4 argon" => "gemini-4-argon".to_owned(),
         "gemini 4 neon" => "gemini-4-neon".to_owned(),
         "claude opus 5.5" => "claude-opus-5-5".to_owned(),
         "claude sonnet 5.5" => "claude-sonnet-5-5".to_owned(),
+        "claude opus 4.6" => "claude-opus-4-6".to_owned(),
+        "claude sonnet 4.6" => "claude-sonnet-4-6".to_owned(),
+        "gemini 3.5 flash lite" => "gemini-3.5-flash-lite".to_owned(),
+        "gemini 3.1 flash lite" => "gemini-3.1-flash-lite".to_owned(),
+        "gemini 2.5 flash lite" => "gemini-2.5-flash-lite".to_owned(),
         "gemini 3.8 flash" => "gemini-3.8-flash".to_owned(),
         "gpt-oss 120b" => "gpt-oss-120b".to_owned(),
-        "orchestrator (carbon)" => "gemini-pro-orchestrator".to_owned(),
-        "orchestrator (argon)" => "gemini-pro-orchestrator-argon".to_owned(),
-        "orchestrator (neon)" => "gemini-pro-orchestrator-neon".to_owned(),
         _ => {
+            if let Some(known) = static_placeholder_family(&raw_lower) {
+                return known.to_owned();
+            }
             let mut slug = String::with_capacity(clean.len());
             let mut prev_dash = true;
             for ch in clean.chars() {
@@ -261,13 +329,38 @@ pub fn extract_antigravity_model(path: &str, body: &Value) -> Option<String> {
     let raw = url_model
         .or_else(|| {
             body.get("model")
+                .or_else(|| body.pointer("/request/model"))
                 .and_then(Value::as_str)
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
         })
         .unwrap_or("");
-    let clean = raw.strip_prefix("models/").unwrap_or(raw).trim();
-    (!clean.is_empty()).then(|| clean.to_owned())
+    let mut clean = raw.trim();
+    loop {
+        if let Some(rest) = clean.strip_prefix("models/") {
+            clean = rest.trim();
+        } else if let Some(rest) = clean.strip_prefix("antigravity/") {
+            clean = rest.trim();
+        } else {
+            break;
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+
+    if let Some(stem) = clean.strip_suffix("-tiered")
+        && let Some(level) = body
+            .pointer("/request/generationConfig/thinkingConfig/thinkingLevel")
+            .or_else(|| body.pointer("/generationConfig/thinkingConfig/thinkingLevel"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return Some(format!("{stem}-{}", level.to_ascii_lowercase()));
+    }
+
+    Some(clean.to_owned())
 }
 
 #[derive(Debug, Clone)]
@@ -291,6 +384,9 @@ pub struct SlotCatalog {
     harvested: Arc<RwLock<HashMap<String, HarvestedFamily>>>,
     quota: Arc<RwLock<QuotaState>>,
     auth_token: Arc<RwLock<Option<String>>>,
+    alias_map: Arc<RwLock<HashMap<String, String>>>,
+    alias_cache_path: Arc<RwLock<Option<PathBuf>>>,
+    last_lazy_refresh: Arc<RwLock<Option<Instant>>>,
 }
 
 fn upsert_quota_entry(
@@ -487,6 +583,167 @@ impl SlotCatalog {
         Self::default()
     }
 
+    pub fn configure_alias_cache(&self, path: PathBuf) {
+        if let Ok(raw) = std::fs::read_to_string(&path)
+            && let Ok(disk_map) = serde_json::from_str::<HashMap<String, String>>(&raw)
+        {
+            let mut guard = self.alias_map.write().unwrap_or_else(|e| e.into_inner());
+            for (k, v) in disk_map {
+                let kl = k.trim().to_ascii_lowercase();
+                let vl = v.trim().to_ascii_lowercase();
+                if !kl.is_empty() && !vl.is_empty() {
+                    guard.insert(kl, vl);
+                }
+            }
+        }
+        *self
+            .alias_cache_path
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(path);
+    }
+
+    fn persist_aliases(&self) {
+        let Some(path) = self
+            .alias_cache_path
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
+            return;
+        };
+        let snapshot = self
+            .alias_map
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if snapshot.is_empty() {
+            return;
+        }
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(json) = serde_json::to_string_pretty(&snapshot) {
+            let _ = std::fs::write(&path, json);
+        }
+    }
+
+    fn insert_alias_pair(alias_guard: &mut HashMap<String, String>, raw: &str, family: &str) -> bool {
+        let key = raw.trim().to_ascii_lowercase();
+        let norm_key = normalize_slot_family(&key);
+        let fam = family.trim().to_ascii_lowercase();
+        if key.is_empty() || fam.is_empty() {
+            return false;
+        }
+        let mut changed = false;
+        if key != fam && alias_guard.get(&key).map(String::as_str) != Some(fam.as_str()) {
+            alias_guard.insert(key, fam.clone());
+            changed = true;
+        }
+        if !norm_key.is_empty()
+            && norm_key != fam
+            && alias_guard.get(&norm_key).map(String::as_str) != Some(fam.as_str())
+        {
+            alias_guard.insert(norm_key, fam);
+            changed = true;
+        }
+        changed
+    }
+
+    #[must_use]
+    pub fn resolve_family(&self, raw_model: &str) -> String {
+        let mut clean = raw_model.trim().to_ascii_lowercase();
+        loop {
+            if let Some(rest) = clean.strip_prefix("models/") {
+                clean = rest.trim().to_owned();
+            } else if let Some(rest) = clean.strip_prefix("antigravity/") {
+                clean = rest.trim().to_owned();
+            } else {
+                break;
+            }
+        }
+        let norm = normalize_slot_family(&clean);
+        {
+            let guard = self.alias_map.read().unwrap_or_else(|e| e.into_inner());
+            if let Some(mapped) = guard.get(&clean) {
+                return mapped.clone();
+            }
+            if let Some(mapped) = guard.get(&norm) {
+                return mapped.clone();
+            }
+        }
+        if let Some(known) = static_placeholder_family(&clean) {
+            return known.to_owned();
+        }
+        norm
+    }
+
+    #[must_use]
+    pub fn is_unresolved_placeholder(&self, raw_model: &str) -> bool {
+        let lower = raw_model.trim().to_ascii_lowercase();
+        let stripped = lower.strip_prefix("models/").unwrap_or(&lower);
+        if !stripped.starts_with("model_placeholder_") && !stripped.starts_with("model_openai_") {
+            return false;
+        }
+        let resolved = self.resolve_family(raw_model);
+        resolved.starts_with("model_placeholder_") || resolved.starts_with("model_openai_")
+    }
+
+    pub async fn ensure_aliases_hydrated(&self) {
+        let should_fetch = {
+            let guard = self
+                .last_lazy_refresh
+                .read()
+                .unwrap_or_else(|e| e.into_inner());
+            guard.is_none_or(|t| t.elapsed() >= Duration::from_secs(10))
+        };
+        if !should_fetch {
+            return;
+        }
+        *self
+            .last_lazy_refresh
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Instant::now());
+        let _ = self.active_fetch_quota().await;
+    }
+
+    #[must_use]
+    pub fn resolve_target(
+        &self,
+        raw_model: &str,
+        mappings: &HashMap<String, ModelTarget>,
+    ) -> (String, Option<ModelTarget>) {
+        let raw_clean = raw_model.trim().to_ascii_lowercase();
+        let raw_stripped = raw_clean
+            .strip_prefix("models/")
+            .or_else(|| raw_clean.strip_prefix("antigravity/"))
+            .unwrap_or(&raw_clean)
+            .to_owned();
+        let family = self.resolve_family(raw_model);
+        let norm_raw = normalize_slot_family(raw_model);
+
+        let target = mappings
+            .get(&raw_stripped)
+            .or_else(|| mappings.get(&family))
+            .or_else(|| mappings.get(&norm_raw))
+            .or_else(|| {
+                let parent = match family.as_str() {
+                    "gemini-pro-orchestrator-argon" => Some("gemini-4-argon"),
+                    "gemini-pro-orchestrator" => Some("gemini-4-carbon"),
+                    "gemini-pro-orchestrator-neon" => Some("gemini-4-neon"),
+                    "gemini-flash-worker-agy" => Some("gemini-4-hydrogen"),
+                    "gemini-2.5-flash-lite" | "gemini-3.1-flash-lite" => {
+                        Some("gemini-3.5-flash-lite")
+                    }
+                    _ => None,
+                }?;
+                mappings.get(parent)
+            })
+            .or_else(|| mappings.get("*"))
+            .cloned();
+
+        (family, target)
+    }
+
     pub fn set_auth_token(&self, token: &str) {
         let trimmed = token.trim();
         if trimmed.is_empty() {
@@ -513,69 +770,94 @@ impl SlotCatalog {
         };
         let mut guard = self.harvested.write().unwrap_or_else(|e| e.into_inner());
         let mut quota_guard = self.quota.write().unwrap_or_else(|e| e.into_inner());
+        let mut alias_changed = false;
         let stamp = now_hms();
         let mut count = 0usize;
         let mut updated_quota = false;
 
-        for (raw_id, meta) in models_obj {
-            let lower = raw_id.to_ascii_lowercase();
-            if lower.starts_with("tab_") || lower.contains("embedding") {
-                continue;
-            }
-            let family = normalize_slot_family(raw_id);
-            if family.is_empty() {
-                continue;
-            }
-            let is_internal = meta
-                .get("isInternal")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            let display = meta
-                .get("displayName")
-                .and_then(Value::as_str)
-                .map(clean_display_name)
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| humanize_family(&family));
-
-            if let Some(q_info) = meta.get("quotaInfo").and_then(Value::as_object) {
-                let frac = q_info.get("remainingFraction").and_then(Value::as_f64);
-                let reset = q_info.get("resetTime").and_then(Value::as_str);
-                if frac.is_some() || reset.is_some() {
-                    if !updated_quota {
-                        quota_guard.entries.retain(|k, _| !k.starts_with("summary:"));
-                        updated_quota = true;
-                    }
-                    upsert_quota_entry(
-                        &mut quota_guard.entries,
-                        &family,
-                        &display,
-                        frac,
-                        reset,
-                        &stamp,
-                    );
+        {
+            let mut alias_guard = self.alias_map.write().unwrap_or_else(|e| e.into_inner());
+            for (raw_id, meta) in models_obj {
+                let lower = raw_id.to_ascii_lowercase();
+                if lower.starts_with("tab_") || lower.contains("embedding") {
+                    continue;
                 }
-            }
+                let raw_disp = meta
+                    .get("displayName")
+                    .or_else(|| meta.get("label"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let family = if raw_disp.trim().is_empty() {
+                    static_placeholder_family(raw_id)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| normalize_slot_family(raw_id))
+                } else {
+                    canonical_family_from_label(raw_id, raw_disp)
+                };
+                if family.is_empty() {
+                    continue;
+                }
+                if Self::insert_alias_pair(&mut alias_guard, raw_id, &family) {
+                    alias_changed = true;
+                }
+                let is_internal = meta
+                    .get("isInternal")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let display = {
+                    let cleaned = clean_display_name(raw_disp);
+                    if cleaned.is_empty() {
+                        humanize_family(&family)
+                    } else {
+                        cleaned
+                    }
+                };
 
-            guard
-                .entry(family)
-                .and_modify(|entry| {
-                    if !is_internal {
-                        entry.is_internal = false;
+                if let Some(q_info) = meta.get("quotaInfo").and_then(Value::as_object) {
+                    let frac = q_info.get("remainingFraction").and_then(Value::as_f64);
+                    let reset = q_info.get("resetTime").and_then(Value::as_str);
+                    if frac.is_some() || reset.is_some() {
+                        if !updated_quota {
+                            quota_guard.entries.retain(|k, _| !k.starts_with("summary:"));
+                            updated_quota = true;
+                        }
+                        upsert_quota_entry(
+                            &mut quota_guard.entries,
+                            &family,
+                            &display,
+                            frac,
+                            reset,
+                            &stamp,
+                        );
                     }
-                    if !entry.raw_variants.contains(raw_id) {
-                        entry.raw_variants.push(raw_id.clone());
-                        entry.raw_variants.sort();
-                    }
-                })
-                .or_insert_with(|| HarvestedFamily {
-                    display_name: display,
-                    is_internal,
-                    raw_variants: vec![raw_id.clone()],
-                });
-            count += 1;
+                }
+
+                guard
+                    .entry(family)
+                    .and_modify(|entry| {
+                        if !is_internal {
+                            entry.is_internal = false;
+                        }
+                        if !entry.raw_variants.contains(raw_id) {
+                            entry.raw_variants.push(raw_id.clone());
+                            entry.raw_variants.sort();
+                        }
+                    })
+                    .or_insert_with(|| HarvestedFamily {
+                        display_name: display,
+                        is_internal,
+                        raw_variants: vec![raw_id.clone()],
+                    });
+                count += 1;
+            }
         }
         if updated_quota {
             quota_guard.updated_at = Some(stamp);
+        }
+        drop(quota_guard);
+        drop(guard);
+        if alias_changed {
+            self.persist_aliases();
         }
         count
     }
@@ -743,6 +1025,9 @@ impl SlotCatalog {
                 source: Some("Local Antigravity".to_owned()),
             });
         }
+        let mut harvested_guard = self.harvested.write().unwrap_or_else(|e| e.into_inner());
+        let mut alias_guard = self.alias_map.write().unwrap_or_else(|e| e.into_inner());
+        let mut alias_changed = false;
         let mut count = 0usize;
         for cfg in configs {
             let Some(raw_model) = cfg
@@ -767,6 +1052,40 @@ impl SlotCatalog {
             if family.is_empty() {
                 continue;
             }
+            if Self::insert_alias_pair(&mut alias_guard, raw_model, &family) {
+                alias_changed = true;
+            }
+            if let Some(alias_id) = cfg
+                .pointer("/modelOrAlias/alias")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && Self::insert_alias_pair(&mut alias_guard, alias_id, &family)
+            {
+                alias_changed = true;
+            }
+            let is_internal = cfg
+                .get("isInternal")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let raw_owned = raw_model.to_owned();
+            harvested_guard
+                .entry(family.clone())
+                .and_modify(|entry| {
+                    if !is_internal {
+                        entry.is_internal = false;
+                    }
+                    if !entry.raw_variants.contains(&raw_owned) {
+                        entry.raw_variants.push(raw_owned.clone());
+                        entry.raw_variants.sort();
+                    }
+                })
+                .or_insert_with(|| HarvestedFamily {
+                    display_name: display.clone(),
+                    is_internal,
+                    raw_variants: vec![raw_owned],
+                });
+
             let Some(q_info) = cfg.get("quotaInfo").and_then(Value::as_object) else {
                 continue;
             };
@@ -790,6 +1109,11 @@ impl SlotCatalog {
                 );
                 count += 1;
             }
+        }
+        drop(alias_guard);
+        drop(harvested_guard);
+        if alias_changed {
+            self.persist_aliases();
         }
         if count > 0 {
             let has_live_groups = quota_guard
@@ -1171,6 +1495,84 @@ mod tests {
         assert_eq!(acc.email.as_deref(), Some("rover@example.com"));
         assert_eq!(acc.plan_name.as_deref(), Some("Google AI Ultra"));
         assert_eq!(acc.tier.as_deref(), Some("ULTRA"));
+    }
+
+    #[test]
+    fn resolves_placeholders_and_orchestrator_parent_inheritance() {
+        let cat = SlotCatalog::new();
+        let raw_user_status = br#"{
+            "userStatus": {
+                "cascadeModelConfigData": {
+                    "clientModelConfigs": [
+                        {
+                            "label": "Gemini 4 Argon (High)",
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M990"},
+                            "quotaInfo": {"remainingFraction": 0.9}
+                        },
+                        {
+                            "label": "Orchestrator (Argon)",
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M991"},
+                            "isInternal": true
+                        },
+                        {
+                            "label": "Claude Opus 5.5 (Max)",
+                            "modelOrAlias": {"model": "MODEL_PLACEHOLDER_M406"}
+                        }
+                    ]
+                }
+            }
+        }"#;
+        assert_eq!(cat.harvest_from_local_user_status(raw_user_status), 1);
+        assert_eq!(cat.resolve_family("MODEL_PLACEHOLDER_M990"), "gemini-4-argon");
+        assert_eq!(
+            cat.resolve_family("MODEL_PLACEHOLDER_M991"),
+            "gemini-pro-orchestrator-argon"
+        );
+        assert_eq!(cat.resolve_family("MODEL_PLACEHOLDER_M406"), "claude-opus-5-5");
+        assert_eq!(
+            normalize_slot_family("antigravity/claude-opus-5-5-max"),
+            "claude-opus-5-5"
+        );
+
+        let mut mappings = HashMap::new();
+        mappings.insert(
+            "gemini-4-argon".to_owned(),
+            ModelTarget {
+                provider_id: "p1".to_owned(),
+                model_id: "deepai/deepai-cyber".to_owned(),
+            },
+        );
+        mappings.insert(
+            "gemini-3.5-flash-lite".to_owned(),
+            ModelTarget {
+                provider_id: "p1".to_owned(),
+                model_id: "fast-lite".to_owned(),
+            },
+        );
+
+        let (fam_argon, tgt_argon) = cat.resolve_target("MODEL_PLACEHOLDER_M990", &mappings);
+        assert_eq!(fam_argon, "gemini-4-argon");
+        assert_eq!(tgt_argon.unwrap().model_id, "deepai/deepai-cyber");
+
+        // Orchestrator (Argon) inherits gemini-4-argon mapping when not explicitly overridden.
+        let (fam_orch, tgt_orch) = cat.resolve_target("MODEL_PLACEHOLDER_M991", &mappings);
+        assert_eq!(fam_orch, "gemini-pro-orchestrator-argon");
+        assert_eq!(tgt_orch.unwrap().model_id, "deepai/deepai-cyber");
+
+        // Background Flash Lite models inherit gemini-3.5-flash-lite mapping.
+        let (_, tgt_fl) = cat.resolve_target("gemini-2.5-flash-lite", &mappings);
+        assert_eq!(tgt_fl.unwrap().model_id, "fast-lite");
+
+        // Explicit orchestrator override takes precedence over parent family.
+        mappings.insert(
+            "gemini-pro-orchestrator-argon".to_owned(),
+            ModelTarget {
+                provider_id: "p2".to_owned(),
+                model_id: "custom-planner".to_owned(),
+            },
+        );
+        let (_, tgt_orch_override) = cat.resolve_target("MODEL_PLACEHOLDER_M991", &mappings);
+        assert_eq!(tgt_orch_override.unwrap().model_id, "custom-planner");
     }
 
     #[test]
